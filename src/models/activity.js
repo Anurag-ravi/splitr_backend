@@ -38,7 +38,6 @@ const activitySchema = new mongoose.Schema({
 });
 
 activitySchema.index({ user: 1, created_at: -1 });
-activitySchema.index({ user: 1, read: 1 });
 activitySchema.index({ user: 1, trip: 1, read: 1 });
 activitySchema.index({ trip: 1 });
 

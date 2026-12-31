@@ -1,184 +1,118 @@
 const Expense = require("../models/expense");
-const Trip = require("../models/trip");
-const TripUser = require("../models/trip_user");
 const Comment = require("../models/comment");
-const Logging = require("../utilities/logging");
+const limits = require("../config/limits");
+const { AppError } = require("../utilities/http");
+const { assertValidSplit } = require("../utilities/split");
+const { requireWriter } = require("../services/trips");
+const { assertBelowCap } = require("../services/caps");
 const {
-  recordActivity,
-  createSystemComment,
+  queueActivity,
+  safeSystemComment,
   snapshotExpense,
 } = require("../utilities/activity");
 
-const safeRecord = async (args) => {
-  try {
-    await recordActivity(args);
-  } catch (e) {
-    Logging.error(`recordActivity(${args.action_type}) failed: ${e.message}`);
+const participantIds = (expense) => [
+  ...new Set(
+    [...expense.paid_by, ...expense.paid_for].map((p) => p.user.toString())
+  ),
+];
+
+/**
+ * Everyone in the split must be in this trip. People who left may stay in an
+ * expense they were already part of, but cannot be added to one.
+ */
+const assertParticipants = (members, ids, alreadyInExpense = []) => {
+  const allowed = new Set(
+    members
+      .filter((m) => m.involved || alreadyInExpense.includes(m._id.toString()))
+      .map((m) => m._id.toString())
+  );
+  if (!ids.every((id) => allowed.has(id))) {
+    throw new AppError(400, "Split includes someone who is not in this trip");
   }
 };
 
 const createExpense = async (req, res) => {
-  const {
-    trip,
-    name,
-    amount,
-    category,
-    split_type,
-    paid_by,
-    paid_for,
-    created,
-  } = req.body;
-  if (
-    !trip ||
-    !name ||
-    !amount ||
-    !category ||
-    !split_type ||
-    !paid_by ||
-    !paid_for
-  )
-    return res.json({ status: 400, message: "Fill all the fields" });
-  const tripObj = await Trip.findOne({ _id: trip }).populate({
-    path: "users",
-    model: "TripUser",
-  });
-  if (!tripObj) return res.json({ status: 400, message: "Trip not found" });
-
-  var user_involved = false;
-  tripObj.users.map((tripUser) => {
-    if (tripUser.user.toString() === req.user._id.toString()) {
-      user_involved = true;
-    }
-  });
-  if (!user_involved)
-    return res.json({ status: 400, message: "Not involved in trip" });
+  const { created, ...fields } = req.valid.body;
+  assertValidSplit(fields);
+  const { trip, members } = await requireWriter(fields.trip, req.user._id);
+  assertParticipants(members, participantIds(fields));
+  await assertBelowCap(
+    Expense,
+    { trip: fields.trip },
+    limits.MAX_EXPENSES_PER_TRIP,
+    "This trip has reached its expense limit"
+  );
 
   const expense = await Expense.create({
-    trip,
-    name,
-    amount,
-    category,
-    split_type,
-    paid_by,
-    paid_for,
+    ...fields,
     created: created || new Date(),
   });
-  tripObj.expenses.push(expense._id);
-  await tripObj.save();
-  await safeRecord({
+  queueActivity({
     action_type: "expense_create",
-    trip_id: trip,
+    trip,
+    members,
     actor_user_id: req.user._id,
     entity_id: expense._id,
     entity_type: "expense",
-    payload: { expense },
+    payload: { expense: snapshotExpense(expense) },
   });
-
   return res.json({ status: 200, data: expense });
 };
 
 const updateExpense = async (req, res) => {
-  const {
-    id,
-    trip,
-    name,
-    amount,
-    category,
-    split_type,
-    paid_by,
-    paid_for,
-    created,
-  } = req.body;
-  if (
-    !trip ||
-    !name ||
-    !amount ||
-    !category ||
-    !split_type ||
-    !paid_by ||
-    !paid_for
-  )
-    return res.json({ status: 400, message: "Fill all the fields" });
-  const tripObj = await Trip.findOne({ _id: trip }).populate({
-    path: "users",
-    model: "TripUser",
-  });
-  if (!tripObj) return res.json({ status: 400, message: "Trip not found" });
+  const { id, trip: tripId, created, ...fields } = req.valid.body;
+  assertValidSplit(fields);
+  // The expense is looked up inside the trip being checked, never by id alone.
+  const [{ trip, members, member }, expense] = await Promise.all([
+    requireWriter(tripId, req.user._id),
+    Expense.findOne({ _id: id, trip: tripId }),
+  ]);
+  if (!expense) throw new AppError(400, "Expense not found");
+  assertParticipants(members, participantIds(fields), participantIds(expense));
 
-  var user_involved = false;
-  tripObj.users.map((tripUser) => {
-    if (tripUser.user.toString() === req.user._id.toString()) {
-      user_involved = true;
-    }
-  });
-  if (!user_involved)
-    return res.json({ status: 400, message: "Not involved in trip" });
-
-  const expense = await Expense.findById(id);
-  if (!expense) return res.json({ status: 400, message: "Expense not found" });
-  const beforeSnapshot = snapshotExpense(expense);
-  expense.name = name;
-  expense.amount = amount;
-  expense.category = category;
-  expense.split_type = split_type;
-  expense.paid_by = paid_by;
-  expense.paid_for = paid_for;
-  if (created) {
-    expense.created = created;
-  }
+  const before = snapshotExpense(expense);
+  expense.set({ ...fields, ...(created && { created }) });
   await expense.save();
+  const after = snapshotExpense(expense);
 
-  const afterSnapshot = snapshotExpense(expense);
-  const actorTripUser = await TripUser.findOne({
-    trip,
-    user: req.user._id,
-  }).select("_id");
-  if (actorTripUser) {
-    await createSystemComment({
-      entity_type: "expense",
-      entity_id: expense._id,
-      trip,
-      created_by: actorTripUser._id,
-      title: "Expense updated",
-      body: `${req.user.name} updated this expense`,
-      diff: { before: beforeSnapshot, after: afterSnapshot },
-    });
-  }
-  await safeRecord({
+  await safeSystemComment({
+    entity_type: "expense",
+    entity_id: expense._id,
+    trip: tripId,
+    created_by: member._id,
+    title: "Expense updated",
+    body: `${req.user.name || member.name} updated this expense`,
+    diff: { before, after },
+  });
+  queueActivity({
     action_type: "expense_update",
-    trip_id: trip,
+    trip,
+    members,
     actor_user_id: req.user._id,
     entity_id: expense._id,
     entity_type: "expense",
-    payload: { expense },
+    payload: { expense: after },
   });
-
   return res.json({ status: 200, data: expense });
 };
 
 const deleteExpense = async (req, res) => {
-  const { id } = req.params;
-  const expense = await Expense.findById(id).populate("trip");
-  if (!expense) {
-    return res.json({ status: 400, message: "Expense not found" });
-  }
-  const trip = await Trip.findById(expense.trip._id);
-  if (!trip) {
-    return res.json({ status: 400, message: "Trip not found" });
-  }
-  const beforeSnapshot = snapshotExpense(expense);
-  const tripId = trip._id;
-  trip.expenses = trip.expenses.filter((exp) => exp.toString() !== id);
-  await trip.save();
-  await expense.deleteOne();
+  const { id } = req.valid.params;
+  const expense = await Expense.findById(id).lean();
+  if (!expense) throw new AppError(400, "Expense not found");
+  const { trip, members } = await requireWriter(expense.trip, req.user._id);
+  const { deletedCount } = await Expense.deleteOne({ _id: id });
+  if (deletedCount === 0) throw new AppError(400, "Expense not found");
   await Comment.deleteMany({ entity_type: "expense", entity_id: id });
-  await safeRecord({
+  queueActivity({
     action_type: "expense_delete",
-    trip_id: tripId,
+    trip,
+    members,
     actor_user_id: req.user._id,
     entity_id: id,
     entity_type: "expense",
-    payload: { expense: beforeSnapshot },
+    payload: { expense: snapshotExpense(expense) },
   });
   return res.json({ status: 200, data: "Expense Deleted" });
 };

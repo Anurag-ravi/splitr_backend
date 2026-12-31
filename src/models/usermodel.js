@@ -9,13 +9,21 @@ const userSchema = new mongoose.Schema({
     country_code: {type: String,},
     email: {type: String, required: true,unique: true},
     phone: {type: String},
-    trips: [{type: mongoose.Schema.Types.ObjectId, ref: 'Trip'}],
-    upi_id: {type: String},
     verified: {type: Boolean, default: false},
     created: {type: Date, default: Date.now},
     dp: { type: String, default: generateRandomNumber },
     fcm_tokens: [{ type: String }],
+    // Bumped to invalidate every token issued so far (see POST /auth/logout-all)
+    token_version: { type: Number, default: 0 },
 });
+
+userSchema.index({ phone: 1 });
+userSchema.index({ fcm_tokens: 1 });
+// Accounts created before emails were normalised may have mixed case.
+userSchema.index(
+    { email: 1 },
+    { name: 'email_ci', collation: { locale: 'en', strength: 2 } }
+);
 
 
 const User = mongoose.model('User', userSchema);

@@ -1,76 +1,73 @@
-const express = require("express");
 const http = require("http");
 const mongoose = require("mongoose");
-const cors = require("cors");
-require("./src/models/expense");
-require("./src/models/payment");
-require("./src/models/usermodel");
-require("./src/models/trip");
-require("./src/models/trip_user");
-require("./src/models/log");
-require("./src/models/comment");
-require("./src/models/activity");
-require("./src/utilities/firebase_admin");
 const config = require("./src/config/config");
 const Logging = require("./src/utilities/logging");
-const Log = require("./src/models/log");
-const router = express();
+const { drain } = require("./src/services/queue");
+const app = require("./src/app");
 
-/** Connect to Mongo */
-mongoose
-  .set("strictQuery", true)
-  .connect(config.MONGODB_URI, {})
-  .then(() => {
-    Logging.success("Mongo connected successfully.");
-    StartServer();
-  })
-  .catch((error) => Logging.error(error));
+const SHUTDOWN_TIMEOUT_MS = 15000;
 
-/** Only Start Server if Mongoose Connects */
-const StartServer = () => {
-  /** Log the request */
-  router.use((req, res, next) => {
-    /** Log the req */
-    Logging.info(`Incoming - [${req.method} ${req.url}]`);
-
-    res.on("finish", () => {
-      /** Log the res */
-      Logging.info(
-        `Result : [${req.method} ${req.url}] - STATUS: ${res.statusCode}`
+/**
+ * Built explicitly so a failure is visible. The usual cause is old duplicate
+ * rows blocking a unique index: run `npm run check-data` to list them.
+ */
+const buildIndexes = async () => {
+  for (const model of Object.values(mongoose.models)) {
+    try {
+      await model.createIndexes();
+    } catch (err) {
+      Logging.error(
+        `Index build failed for ${model.modelName}: ${err.message}`,
       );
-    });
-
-    next();
-  });
-
-  router.use(express.urlencoded({ extended: false }));
-  router.use(express.json());
-  router.use(cors());
-
-  /** Routes */
-
-  router.get("/", (req, res) => {
-    res.status(200).json({ hello: "world" });
-  });
-  router.get("/demo", (req, res) => {
-    res.status(200).json({ demo: "demo" });
-  });
-  router.post("/log", async (req, res) => {
-    const { message, user, category } = req.body;
-    if (!message)
-      return res.json({ status: 400, message: "Missing parameters" });
-    await Log.create({ message, user, category });
-    return res.json({ status: 200, message: "Log created successfully" });
-  });
-  router.use("/auth", require("./src/routes/login"));
-  router.use("/trip", require("./src/routes/trip"));
-  router.use("/expense", require("./src/routes/expense"));
-  router.use("/payment", require("./src/routes/payment"));
-  router.use("/comment", require("./src/routes/comment"));
-  router.use("/activity", require("./src/routes/activity"));
-
-  const httpServer = http.createServer(router);
-  httpServer.listen(config.PORT, () => {
-    Logging.verbose(`Server is running on port ${config.PORT}`);
-  });
+    }
+  }
 };
+
+const start = async () => {
+  mongoose.set("strictQuery", true);
+  mongoose.set("autoIndex", false);
+  await mongoose.connect(config.MONGODB_URI, {
+    maxPoolSize: 50,
+    serverSelectionTimeoutMS: 10000,
+  });
+  Logging.success("Mongo connected successfully.");
+  await buildIndexes();
+
+  const server = http.createServer(app);
+  server.requestTimeout = 30000;
+  server.headersTimeout = 15000;
+  server.on("error", (err) => {
+    Logging.error(err);
+    process.exit(1);
+  });
+  server.listen(config.PORT, () => {
+    Logging.success(`Server is running on ${config.PORT}`);
+    if (process.send) process.send("ready"); // PM2 wait_ready
+  });
+
+  let stopping = false;
+  const shutdown = async () => {
+    if (stopping) return;
+    stopping = true;
+    Logging.info("Shutting down");
+    setTimeout(() => process.exit(1), SHUTDOWN_TIMEOUT_MS).unref();
+    await new Promise((resolve) => {
+      server.close(resolve);
+      server.closeIdleConnections();
+    });
+    await drain();
+    await mongoose.disconnect();
+    process.exit(0);
+  };
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
+};
+
+// Route errors are handled in Express. This is the net for anything missed: one
+// stray rejection should not take every user's connection down.
+process.on("unhandledRejection", (err) => Logging.error(err));
+
+start().catch((err) => {
+  Logging.error(err);
+  process.exit(1);
+});
