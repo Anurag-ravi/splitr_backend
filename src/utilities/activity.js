@@ -1,10 +1,10 @@
+const mongoose = require("mongoose");
 const Activity = require("../models/activity");
 const Comment = require("../models/comment");
-const Trip = require("../models/trip");
-const TripUser = require("../models/trip_user");
 const Logging = require("./logging");
 const { renderActivityRows } = require("./activity_render");
 const { sendActivityNotifications } = require("../services/fcm");
+const { enqueue } = require("../services/queue");
 
 const toPerson = (tu) => ({
   tripUserId: tu._id,
@@ -12,140 +12,92 @@ const toPerson = (tu) => ({
   name: tu.name,
 });
 
+/**
+ * Writes one Activity per recipient and sends the pushes. `trip` and `members`
+ * (all TripUsers, as returned by requireMember) come from the request, so
+ * nothing is read again here.
+ *
+ * `target_user_ids` is for member_add / member_remove: one event per person, all
+ * written together. The person themselves is always told.
+ */
 const recordActivity = async ({
   action_type,
-  trip_id,
+  trip,
+  members,
   actor_user_id,
   entity_id,
   entity_type,
   payload = {},
+  target_user_ids = [null],
   extra_recipient_user_ids = [],
 }) => {
-  const trip = await Trip.findById(trip_id).select("_id name").lean();
-  if (!trip) throw new Error(`Trip ${trip_id} not found`);
+  const people = members.filter((m) => m.user);
+  const byUserId = new Map(people.map((m) => [m.user.toString(), toPerson(m)]));
+  const byTripUserId = new Map(people.map((m) => [m._id.toString(), toPerson(m)]));
+  const find = (map, id) => (id && map.get(id.toString())) || null;
 
-  const involved = await TripUser.find({ trip: trip_id, involved: true })
-    .select("_id user name")
-    .lean();
+  const actor = find(byUserId, actor_user_id);
+  if (!actor) throw new Error("Actor TripUser not found");
+  const involved = people.filter((m) => m.involved).map((m) => m.user.toString());
 
-  const indexByTripUserId = new Map();
-  const indexByUserId = new Map();
-  for (const tu of involved) {
-    indexByTripUserId.set(tu._id.toString(), tu);
-    indexByUserId.set(tu.user.toString(), tu);
-  }
-
-  let actorTu = indexByUserId.get(actor_user_id.toString());
-  if (!actorTu) {
-    actorTu = await TripUser.findOne({ trip: trip_id, user: actor_user_id })
-      .select("_id user name")
-      .lean();
-  }
-  if (!actorTu) throw new Error("Actor TripUser not found");
-  indexByTripUserId.set(actorTu._id.toString(), actorTu);
-  indexByUserId.set(actorTu.user.toString(), actorTu);
-  const actor = toPerson(actorTu);
-
-  const resolveByUserId = async (userId) => {
-    const cached = indexByUserId.get(userId.toString());
-    if (cached) return cached;
-    const tu = await TripUser.findOne({ trip: trip_id, user: userId })
-      .select("_id user name")
-      .lean();
-    if (tu) {
-      indexByTripUserId.set(tu._id.toString(), tu);
-      indexByUserId.set(tu.user.toString(), tu);
-    }
-    return tu;
-  };
-
-  const resolveByTripUserId = async (tripUserId) => {
-    if (!tripUserId) return null;
-    const cached = indexByTripUserId.get(tripUserId.toString());
-    if (cached) return cached;
-    const tu = await TripUser.findById(tripUserId)
-      .select("_id user name")
-      .lean();
-    if (tu) {
-      indexByTripUserId.set(tu._id.toString(), tu);
-      indexByUserId.set(tu.user.toString(), tu);
-    }
-    return tu;
-  };
-
-  let target = null;
-  let by = null;
-  let to = null;
-
-  if (action_type === "member_add" || action_type === "member_remove") {
-    const targetTu = await resolveByUserId(payload.target_user_id);
-    if (!targetTu) throw new Error("Target TripUser not found");
-    target = toPerson(targetTu);
-  }
-
-  if (
-    action_type === "payment_create" ||
-    action_type === "payment_update" ||
-    action_type === "payment_delete"
-  ) {
-    const payment = payload.payment;
-    if (payment) {
-      const [byTu, toTu] = await Promise.all([
-        resolveByTripUserId(payment.by),
-        resolveByTripUserId(payment.to),
-      ]);
-      if (byTu) by = toPerson(byTu);
-      if (toTu) to = toPerson(toTu);
-    }
-  }
-
-  const recipients = involved.map(toPerson);
-  const seen = new Set(recipients.map((r) => r.userId.toString()));
-  for (const uid of extra_recipient_user_ids) {
-    if (!uid || seen.has(uid.toString())) continue;
-    const tu = await resolveByUserId(uid);
-    if (tu) {
-      recipients.push(toPerson(tu));
-      seen.add(tu.user.toString());
-    }
-  }
-
-  if (recipients.length === 0) return [];
-
-  const rows = renderActivityRows({
-    action_type,
-    trip,
-    actor,
-    target,
-    by,
-    to,
-    expense: payload.expense || payload.entity,
-    payment: payload.payment || payload.entity,
-    rename: payload.before
-      ? { before: payload.before, after: payload.after }
-      : null,
-    comment_body: payload.body,
-    entity_id,
-    entity_type,
-    recipients,
-  });
-
-  let inserted;
-  try {
-    inserted = await Activity.insertMany(rows, { ordered: false });
-  } catch (err) {
-    Logging.error(`Activity insertMany partial/failed: ${err.message}`);
-    inserted = err.insertedDocs || [];
-  }
-
-  if (inserted.length > 0) {
-    void sendActivityNotifications(inserted).catch((e) =>
-      Logging.error(`FCM dispatch error: ${e.message}`)
+  const rows = target_user_ids.flatMap((targetId) => {
+    const recipientIds = new Set(
+      [...involved, ...extra_recipient_user_ids, targetId].filter(Boolean).map(String)
     );
-  }
+    return renderActivityRows({
+      action_type,
+      trip,
+      actor,
+      target: find(byUserId, targetId),
+      by: find(byTripUserId, payload.payment && payload.payment.by),
+      to: find(byTripUserId, payload.payment && payload.payment.to),
+      expense: payload.expense || payload.entity,
+      payment: payload.payment || payload.entity,
+      rename: payload.before
+        ? { before: payload.before, after: payload.after }
+        : null,
+      comment_body: payload.body,
+      entity_id: new mongoose.Types.ObjectId(entity_id.toString()),
+      entity_type,
+      recipients: [...recipientIds]
+        .map((id) => byUserId.get(id))
+        .filter(Boolean),
+    });
+  });
+  if (rows.length === 0) return;
 
-  return inserted;
+  // Rows are built above from trusted, already typed values. Inserting them
+  // directly skips creating and validating a Mongoose document per recipient.
+  const created_at = new Date();
+  for (const row of rows) {
+    row._id = new mongoose.Types.ObjectId();
+    row.read = false;
+    row.created_at = created_at;
+  }
+  await Activity.collection.insertMany(rows, { ordered: false });
+
+  // A muted person only hears that they were added, nothing else.
+  const muted = new Set(
+    people.filter((m) => m.muted).map((m) => m.user.toString())
+  );
+  const added = new Set(
+    action_type === "member_add" ? target_user_ids.map(String) : []
+  );
+  const told = new Set();
+  await sendActivityNotifications(
+    rows.filter((row) => {
+      const id = row.user.toString();
+      if (!muted.has(id)) return true;
+      if (!added.has(id) || told.has(id)) return false;
+      told.add(id);
+      return true;
+    })
+  );
 };
+
+/** Records the activity in the background; the response does not wait for it. */
+const queueActivity = (args) =>
+  enqueue(args.action_type, () => recordActivity(args));
 
 const createSystemComment = async ({
   entity_type,
@@ -169,6 +121,15 @@ const createSystemComment = async ({
     diff: diff || null,
     created_at: new Date(),
   });
+};
+
+/** The change is already saved here, so a failed audit comment only gets logged. */
+const safeSystemComment = async (args) => {
+  try {
+    await createSystemComment(args);
+  } catch (e) {
+    Logging.error(`System comment on ${args.entity_type} failed: ${e.message}`);
+  }
 };
 
 const snapshotExpense = (expense) => ({
@@ -196,7 +157,9 @@ const snapshotPayment = (payment) => ({
 
 module.exports = {
   recordActivity,
+  queueActivity,
   createSystemComment,
+  safeSystemComment,
   snapshotExpense,
   snapshotPayment,
 };

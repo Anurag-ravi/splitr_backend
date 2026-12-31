@@ -1,5 +1,5 @@
 const mongoose = require("mongoose");
-const Double = require("@mongoosejs/double");
+const { Double } = mongoose.Schema.Types;
 
 const categories = [
   "bicycle",
@@ -56,6 +56,7 @@ const expenseSchema = new mongoose.Schema({
   created: { type: Date, default: Date.now },
   paid_by: [
     {
+      _id: false,
       user: {
         type: mongoose.Schema.Types.ObjectId,
         ref: "TripUser",
@@ -66,6 +67,7 @@ const expenseSchema = new mongoose.Schema({
   ],
   paid_for: [
     {
+      _id: false,
       user: {
         type: mongoose.Schema.Types.ObjectId,
         ref: "TripUser",
@@ -80,5 +82,8 @@ const expenseSchema = new mongoose.Schema({
   ],
 });
 
+expenseSchema.index({ trip: 1 });
+
 const Expense = mongoose.model("Expense", expenseSchema);
 module.exports = Expense;
+module.exports.categories = categories;

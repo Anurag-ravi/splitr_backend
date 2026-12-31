@@ -1,9 +1,25 @@
 const express = require("express");
 const router = express.Router();
 const { authMiddleware } = require("../middlewares/auth");
-const { getActivities, getActivityDetail, markActivityAsRead } = require("../controllers/activity");
+const { validate } = require("../middlewares/validate");
+const { asyncHandler } = require("../utilities/http");
+const schemas = require("../utilities/schemas");
+const {
+  getActivities,
+  markActivityAsRead,
+} = require("../controllers/activity");
 
-router.get("/", authMiddleware, getActivities);
-router.post("/:id/read", authMiddleware, markActivityAsRead);
+router.use(authMiddleware);
+
+router.get(
+  "/",
+  validate({ query: schemas.page }),
+  asyncHandler(getActivities)
+);
+router.post(
+  "/:id/read",
+  validate({ params: schemas.idParam }),
+  asyncHandler(markActivityAsRead)
+);
 
 module.exports = router;

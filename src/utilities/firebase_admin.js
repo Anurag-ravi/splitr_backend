@@ -1,13 +1,14 @@
-const admin = require("firebase-admin");
-var serviceAccount = require("/etc/secrets/serviceAccount.json");
-const Logging = require("../utilities/logging");
+const { initializeApp, cert } = require("firebase-admin/app");
+const { getAuth } = require("firebase-admin/auth");
+const { getMessaging } = require("firebase-admin/messaging");
+const config = require("../config/config");
+const Logging = require("./logging");
 
-admin.initializeApp({
-  credential: admin.credential.cert(serviceAccount)
-});
+const app = initializeApp({ credential: cert(config.FIREBASE_SERVICE_ACCOUNT) });
 
 Logging.info("Firebase Admin initialized successfully.");
 
 module.exports = {
-    admin,
-}
+  verifyIdToken: (token) => getAuth(app).verifyIdToken(token),
+  sendEach: (messages) => getMessaging(app).sendEach(messages),
+};

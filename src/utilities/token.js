@@ -1,43 +1,36 @@
 const jwt = require("jsonwebtoken");
 const config = require("../config/config");
 const User = require("../models/usermodel");
-const Logging = require("../utilities/logging");
 
-const generateToken = (user) => {
-  const payload = {
-    email: user.email,
-  };
-  return jwt.sign(payload, config.JWT_SECRET, { expiresIn: "365d" });
-};
+const ISSUER = "splittr";
+const AUDIENCE = "splittr-app";
 
+const generateToken = (user) =>
+  jwt.sign({ tv: user.token_version || 0 }, config.JWT_SECRET, {
+    algorithm: "HS256",
+    subject: user._id.toString(),
+    issuer: ISSUER,
+    audience: AUDIENCE,
+    expiresIn: config.JWT_EXPIRES_IN,
+  });
+
+/** Returns { user, issuedAt }, or null when the token is not acceptable. */
 const verifyToken = async (token) => {
+  let decoded;
   try {
-    var decoded = jwt.verify(token, config.JWT_SECRET);
-    var email = decoded.email;
-    const user = await User.findOne({ email });
-    if (!user) {
-      return { error: "User not found", user: null, valid: false };
-    }
-    return { error: null, user: user, valid: true };
-  } catch (err) {
-    Logging.error(err);
-    return { error: err, user: null, valid: false };
+    decoded = jwt.verify(token, config.JWT_SECRET, {
+      algorithms: ["HS256"],
+      issuer: ISSUER,
+      audience: AUDIENCE,
+    });
+  } catch {
+    return null;
   }
+  const user = await User.findById(decoded.sub)
+    .select("-trips -fcm_tokens")
+    .lean();
+  if (!user || (user.token_version || 0) !== decoded.tv) return null;
+  return { user, issuedAt: decoded.iat * 1000 };
 };
 
-const verifyOauthToken = async (token) => {
-  try {
-    var decoded = jwt.verify(token, config.JWT_SECRET);
-    var email = decoded.email;
-    return { error: null, email: email, valid: true };
-  } catch (err) {
-    Logging.error(err);
-    return { error: err, email: null, valid: false };
-  }
-};
-
-module.exports = {
-  generateToken,
-  verifyToken,
-  verifyOauthToken,
-};
+module.exports = { generateToken, verifyToken };

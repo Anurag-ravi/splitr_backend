@@ -17,5 +17,8 @@ const commentSchema = new mongoose.Schema({
   created_at: { type: Date, default: Date.now },
 });
 
+commentSchema.index({ entity_type: 1, entity_id: 1, created_at: -1 });
+commentSchema.index({ trip: 1 });
+
 const Comment = mongoose.model("Comment", commentSchema);
 module.exports = Comment;

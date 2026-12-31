@@ -1,172 +1,104 @@
-const {admin} = require("../utilities/firebase_admin");
 const User = require("../models/usermodel");
-const { generateAndSendOTP, verifyOTP } = require("../utilities/otp");
-const { verifyOauthToken, generateToken } = require("../utilities/token");
-const { error } = require("../utilities/logging");
+const limits = require("../config/limits");
+const { verifyIdToken } = require("../utilities/firebase_admin");
+const { generateToken } = require("../utilities/token");
+const { AppError } = require("../utilities/http");
+const { consume } = require("../middlewares/rate_limit");
+const { publicUser, friendView, getOrCreateUser } = require("../services/users");
+const schemas = require("../utilities/schemas");
 
 const oauthLogin = async (req, res) => {
-  const { token } = req.body;
-  if (!token)
-    return res.json({ status: 400, message: "OAuth token not found" });
-  const data = await verifyOauthToken(token);
-  if (!data.valid)
-    return res.json({ status: 401, message: "Invalid OAuth token" });
-  // token is verified
-  const email = data.email;
-  const user = await User.findOne({ email: email });
-  var newUser;
-  if (!user) {
-    newUser = await User.create({
-      email: email,
-    });
-    const newToken = generateToken(newUser);
-    return res.json({
-      status: 200,
-      token: newToken,
-      registered_now: true,
-      user: newUser,
-    });
+  let decoded;
+  try {
+    decoded = await verifyIdToken(req.valid.body.token);
+  } catch {
+    throw new AppError(401, "Invalid OAuth token");
   }
-  const newToken = generateToken(user);
+  // Google is the only way in, even if other providers get enabled in Firebase.
+  // An unverified address proves nothing about who owns the mailbox.
+  const email = schemas.email.safeParse(decoded.email);
+  if (
+    decoded.firebase?.sign_in_provider !== "google.com" ||
+    decoded.email_verified !== true ||
+    !email.success
+  ) {
+    throw new AppError(401, "Invalid OAuth token");
+  }
+  const user = await getOrCreateUser(email.data);
   return res.json({
     status: 200,
-    token: newToken,
+    token: generateToken(user),
     registered_now: !user.verified,
-    user: user,
+    user: publicUser(user),
   });
 };
 
-const oauthLoginV1 = async (req, res) => {
-  const { token } = req.body;
-  if (!token)
-    return res.json({ status: 400, message: "OAuth token not found" });
-
-  try {
-    const decodedToken = await admin.auth().verifyIdToken(token);
-    const email = decodedToken.email;
-    if (!email) {
-      return res.json({ status: 401, message: "Invalid OAuth token" });
-    }
-    const user = await User.findOne({ email: email });
-    var newUser;
-    if (!user) {
-      newUser = await User.create({
-        email: email,
-      });
-      const newToken = generateToken(newUser);
-      return res.json({
-        status: 200,
-        token: newToken,
-        registered_now: true,
-        user: newUser,
-      });
-    }
-    const newToken = generateToken(user);
-    return res.json({
-      status: 200,
-      token: newToken,
-      registered_now: !user.verified,
-      user: user,
-    });
-  } catch (err) {
-    error(`Error verifying Firebase ID token: ${err}`);
-    return res.json({ status: 401, message: "Invalid OAuth token" });
-  }
+const saveProfile = async (req, res, extra) => {
+  const { name, country_code, number } = req.valid.body;
+  const user = await User.findByIdAndUpdate(
+    req.user._id,
+    { $set: { name, country_code, phone: number, ...extra } },
+    { returnDocument: "after" }
+  ).lean();
+  if (!user) throw new AppError(401, "Unauthorized");
+  return res.json({
+    status: 200,
+    user: publicUser(user),
+    token: generateToken(user),
+  });
 };
 
-const oauthRegister = async (req, res) => {
-  const { name, country_code, number, upi_id } = req.body;
-  const user = req.user;
-  if (!name || !country_code || !number || !upi_id)
-    return res.json({ status: 400, message: "Missing parameters" });
-  user.name = name;
-  user.country_code = country_code;
-  user.phone = number;
-  user.upi_id = upi_id;
-  user.verified = true;
-  await user.save();
-  const token = generateToken(user);
-  return res.json({ status: 200, user: user, token: token });
-};
-
-const updateProfile = async (req, res) => {
-  const { name, country_code, number, upi_id } = req.body;
-  const user = req.user;
-  if (!name || !country_code || !number || !upi_id)
-    return res.json({ status: 400, message: "Missing parameters" });
-  user.name = name;
-  user.country_code = country_code;
-  user.phone = number;
-  user.upi_id = upi_id;
-  await user.save();
-  const token = generateToken(user);
-  return res.json({ status: 200, user: user, token: token });
-};
+const oauthRegister = (req, res) => saveProfile(req, res, { verified: true });
+const updateProfile = (req, res) => saveProfile(req, res, {});
 
 const getFriends = async (req, res) => {
-  const { contacts } = req.body;
-  contacts.splice(contacts.indexOf(req.user.phone), 1);
-  const friends = await User.find({ phone: { $in: contacts } }).sort({
-    name: "asc",
-  });
-  return res.json({ status: 200, friends: friends });
-};
-
-const otpLogin = async (req, res) => {
-  const { email } = req.body;
-  // generate otp
-  const data = await generateAndSendOTP(email);
-  if (!data.send) {
-    return res.json({ status: 400, message: "An Error occured, try again" });
-  }
-  return res.json({ status: 200, hash: data.hash });
-};
-
-const otpVerify = async (req, res) => {
-  const { email, otp, hash } = req.body;
-  var user = await User.findOne({ email: email });
-
-  const data = await verifyOTP(email, otp, hash);
-  if (!data.verified) {
-    if (data.t === 1) return res.json({ status: 400, message: "Invalid OTP" });
-    if (data.t === 2) return res.json({ status: 400, message: "OTP Expired" });
-    if (data.t === 3)
-      return res.json({ status: 400, message: "An Error occured, try again" });
-  }
-  if (!user) {
-    user = await User.create({
-      email: email,
-    });
-  }
-  const token = generateToken(user);
-  return res.json({
-    status: 200,
-    token: token,
-    registered_now: !user.verified,
-    user: user,
-  });
+  const contacts = req.valid.body.contacts.filter((c) => c !== req.user.phone);
+  if (contacts.length === 0) return res.json({ status: 200, friends: [] });
+  // Counted per number, so the endpoint cannot be used to walk all numbers.
+  await consume("contactNumbersDaily", req.user._id, contacts.length);
+  const friends = await User.find({
+    phone: { $in: contacts },
+    verified: true,
+    _id: { $ne: req.user._id },
+  })
+    .select("name email country_code phone dp")
+    .sort({ name: 1 })
+    .limit(limits.MAX_CONTACTS)
+    .lean();
+  return res.json({ status: 200, friends: friends.map(friendView) });
 };
 
 const updateFcmToken = async (req, res) => {
-  const { token, action } = req.body;
-  if (!token || !action)
-    return res.json({ status: 400, message: "Missing parameters" });
-  if (!["add", "remove"].includes(action))
-    return res.json({
-      status: 400,
-      message: "action must be 'add' or 'remove'",
-    });
-  const user = req.user;
+  const { token, action } = req.valid.body;
+  // A device token belongs to whoever is signed in on that device now.
+  const steps = [
+    {
+      updateMany: {
+        filter: { fcm_tokens: token },
+        update: { $pull: { fcm_tokens: token } },
+      },
+    },
+  ];
   if (action === "add") {
-    if (!user.fcm_tokens.includes(token)) {
-      user.fcm_tokens.push(token);
-      await user.save();
-    }
-  } else {
-    user.fcm_tokens = user.fcm_tokens.filter((t) => t !== token);
-    await user.save();
+    const push = { $each: [token], $slice: -limits.MAX_FCM_TOKENS };
+    steps.push({
+      updateOne: {
+        filter: { _id: req.user._id },
+        update: { $push: { fcm_tokens: push } },
+      },
+    });
   }
+  await User.bulkWrite(steps); // ordered, in one round trip
   return res.json({ status: 200, message: "FCM token updated" });
+};
+
+/** Invalidates every token of this account and stops its notifications. */
+const logoutAll = async (req, res) => {
+  await User.updateOne(
+    { _id: req.user._id },
+    { $inc: { token_version: 1 }, $set: { fcm_tokens: [] } }
+  );
+  return res.json({ status: 200, message: "Logged out on all devices" });
 };
 
 module.exports = {
@@ -174,8 +106,6 @@ module.exports = {
   oauthRegister,
   updateProfile,
   getFriends,
-  otpLogin,
-  otpVerify,
   updateFcmToken,
-  oauthLoginV1,
+  logoutAll,
 };

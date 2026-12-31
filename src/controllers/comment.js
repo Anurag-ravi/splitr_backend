@@ -1,90 +1,92 @@
-const mongoose = require("mongoose");
 const Comment = require("../models/comment");
-const TripUser = require("../models/trip_user");
 const Expense = require("../models/expense");
 const Payment = require("../models/payment");
-const Logging = require("../utilities/logging");
-const { recordActivity } = require("../utilities/activity");
+const limits = require("../config/limits");
+const { AppError } = require("../utilities/http");
+const { requireMember, requireWriter } = require("../services/trips");
+const { assertBelowCap } = require("../services/caps");
+const { queueActivity } = require("../utilities/activity");
+
+const findEntity = async (entity_type, entity_id) => {
+  const Model = entity_type === "expense" ? Expense : Payment;
+  const entity = await Model.findById(entity_id)
+    .select("trip name category amount")
+    .lean();
+  if (!entity) throw new AppError(400, "Not found");
+  return entity;
+};
 
 const getComments = async (req, res) => {
-  const { entity_type, entity_id } = req.params;
-  if (!entity_type || !entity_id) {
-    return res.json({ status: 400, message: "Missing parameters" });
-  }
-  if (!["expense", "payment"].includes(entity_type)) {
-    return res.json({ status: 400, message: "Invalid entity type" });
-  }
-
-  if (!mongoose.Types.ObjectId.isValid(entity_id)) {
-    return res.json({ status: 400, message: "Invalid entity ID" });
-  }
+  const { entity_type, entity_id } = req.valid.params;
+  const entity = await findEntity(entity_type, entity_id);
+  const { members } = await requireMember(entity.trip, req.user._id);
+  // Newest ones if there are too many, returned oldest first.
   const comments = await Comment.find({ entity_type, entity_id })
-    .populate({ path: "created_by", model: "TripUser" })
-    .sort({ created_at: 1 });
-  return res.json({ status: 200, data: comments });
+    .sort({ created_at: -1 })
+    .limit(limits.MAX_COMMENTS_PER_ENTITY)
+    .batchSize(limits.MAX_COMMENTS_PER_ENTITY)
+    .lean();
+  const authors = new Map(members.map((m) => [m._id.toString(), m]));
+  return res.json({
+    status: 200,
+    data: comments.reverse().map((comment) => ({
+      ...comment,
+      created_by: authors.get(comment.created_by.toString()) || null,
+    })),
+  });
 };
 
 const createComment = async (req, res) => {
-  const { entity_type, entity_id, trip, title, body } = req.body;
-  if (!entity_type || !entity_id || !trip || !title) {
-    return res.json({ status: 400, message: "Missing parameters" });
-  }
-  if (!["expense", "payment"].includes(entity_type)) {
-    return res.json({ status: 400, message: "Invalid entity type" });
-  }
-  const tripUser = await TripUser.findOne({ trip, user: req.user._id });
-  if (!tripUser || !tripUser.involved) {
-    return res.json({ status: 400, message: "Not involved in trip" });
-  }
-  const entity_type_model = entity_type === "expense" ? "Expense" : "Payment";
+  const { entity_type, entity_id, trip: tripId, title, body } = req.valid.body;
+  const [{ trip, members, member }, entity] = await Promise.all([
+    requireWriter(tripId, req.user._id),
+    findEntity(entity_type, entity_id),
+  ]);
+  if (entity.trip.toString() !== tripId) throw new AppError(400, "Not found");
+  await assertBelowCap(
+    Comment,
+    { entity_type, entity_id },
+    limits.MAX_COMMENTS_PER_ENTITY,
+    "Comment limit reached"
+  );
+
   const comment = await Comment.create({
     entity_type,
     entity_id,
-    entity_type_model,
-    trip,
+    entity_type_model: entity_type === "expense" ? "Expense" : "Payment",
+    trip: tripId,
     type: "user",
-    created_by: tripUser._id,
+    created_by: member._id,
     title,
     body: body || "",
   });
-  const populated = await comment.populate({ path: "created_by", model: "TripUser" });
-
-  const entity =
-    entity_type === "expense"
-      ? await Expense.findById(entity_id).select("_id name category").lean()
-      : await Payment.findById(entity_id).select("_id amount").lean();
-  if (entity) {
-    try {
-      await recordActivity({
-        action_type: entity_type === "expense" ? "expense_comment" : "payment_comment",
-        trip_id: trip,
-        actor_user_id: req.user._id,
-        entity_id,
-        entity_type,
-        payload: { entity, body: body || title },
-      });
-    } catch (e) {
-      Logging.error(`recordActivity(${entity_type}_comment) failed: ${e.message}`);
-    }
-  }
-
-  return res.json({ status: 200, data: populated });
+  queueActivity({
+    action_type: entity_type === "expense" ? "expense_comment" : "payment_comment",
+    trip,
+    members,
+    actor_user_id: req.user._id,
+    entity_id,
+    entity_type,
+    payload: { entity, body: body || title },
+  });
+  return res.json({
+    status: 200,
+    data: { ...comment.toObject(), created_by: member },
+  });
 };
 
 const deleteComment = async (req, res) => {
-  const { id } = req.params;
-  const comment = await Comment.findById(id);
-  if (!comment) {
-    return res.json({ status: 400, message: "Comment not found" });
-  }
+  const { id } = req.valid.params;
+  const comment = await Comment.findById(id).lean();
+  if (!comment) throw new AppError(400, "Comment not found");
+  const { member } = await requireMember(comment.trip, req.user._id);
   if (comment.type === "system") {
-    return res.json({ status: 403, message: "Cannot delete system-generated comments" });
+    throw new AppError(403, "Cannot delete system-generated comments");
   }
-  const tripUser = await TripUser.findOne({ trip: comment.trip, user: req.user._id });
-  if (!tripUser || comment.created_by.toString() !== tripUser._id.toString()) {
-    return res.json({ status: 403, message: "Can only delete your own comments" });
+  if (comment.created_by.toString() !== member._id.toString()) {
+    throw new AppError(403, "Can only delete your own comments");
   }
-  await comment.deleteOne();
+  await Comment.deleteOne({ _id: id });
   return res.json({ status: 200, message: "Comment deleted" });
 };
 
